@@ -1855,3 +1855,5 @@ timestamp,event,tracking_id,contractor_id,send_type,county,trade,ip,user_agent
 2026-12-02 22:13:23,open,ctr_0ad26c50d194_followup_2_sarasota_general_contractor__v0,ctr,0ad26c50d194,followup,2_sarasota_general_contractor__v0,"16.98.12.150, 172.71.147.105","Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0"
 2026-12-05 01:04:29,open,ctr_3945e2c39d15_followup_2_miami_dade_general_contractor__v1,ctr,3945e2c39d15,followup,2_miami_dade_general_contractor__v1,"140.248.44.1, 172.71.146.81",Mozilla/5.0
 2026-12-13 16:01:41,open,ctr_3945e2c39d15_followup_2_miami_dade_general_contractor__v1,ctr,3945e2c39d15,followup,2_miami_dade_general_contractor__v1,"140.248.44.0, 172.71.147.95",Mozilla/5.0
+2026-12-14 15:58:54,open,2045_first_outreach_sarasota_roofing__v2,2045,first,outreach,sarasota_roofing__v2,"47.202.9.132, 172.71.151.131",Mozilla/4.0 (compatible; ms-office; MSOffice 16)
+2026-12-14 15:58:56,open,2045_followup_2_sarasota_roofing__v1,2045,followup,2,sarasota_roofing__v1,"47.202.9.132, 172.71.151.128",Mozilla/4.0 (compatible; ms-office; MSOffice 16)
