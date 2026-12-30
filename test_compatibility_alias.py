@@ -43,6 +43,11 @@ a = c.get("/pixel/synthetic?cache=1")
 assert a.status_code == 307 and a.headers["Location"] == base + "/pixel/synthetic?cache=1"
 a = c.get("/click/https://untrusted.invalid/token?to=https%3A%2F%2Funtrusted.invalid")
 assert a.status_code == 307 and a.headers["Location"].startswith(base + "/click/")
+for bad in ("/click/../flush", "/pixel/%2e%2e/flush", "/click/a/../../flush",
+            "/click/a/%2E%2E/%2e%2e/flush", "/click/%252e%252e/flush",
+            "/click/a%5c..%5cflush", "/pixel/a//b"):
+    blocked = c.get(bad)
+    assert blocked.status_code in {400, 404, 405} and "Location" not in blocked.headers, bad
 assert c.head("/pixel/synthetic").status_code == 405
 assert c.post("/click/synthetic").status_code != 200
 assert c.get("/flush").status_code == 405
