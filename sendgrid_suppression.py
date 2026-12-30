@@ -5,6 +5,8 @@ import io
 import os
 from datetime import datetime, timezone
 
+import privacy
+
 SUPPRESSION_PATH = "sendgrid_suppressions.csv"
 SUPPRESSION_HEADERS = ["email_hash", "reason", "event", "sg_event_id", "updated_at"]
 HARD_EVENTS = {"bounce", "dropped", "spamreport", "unsubscribe", "group_unsubscribe"}
@@ -31,7 +33,7 @@ def build_suppression_rows(events: list[dict], existing_csv: str = "") -> str:
             if not (status.startswith("5") or bounce_type in HARD_BOUNCE_TYPES):
                 continue
         h = email_hash(email)
-        reason = str(e.get("reason") or event)
+        reason = privacy.reason(e.get("reason") or event, event)
         by_hash[h] = {
             "email_hash": h,
             "reason": reason,
