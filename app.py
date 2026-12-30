@@ -37,6 +37,7 @@ from urllib.parse import urlparse
 
 import requests
 from flask import Flask, Response, jsonify, redirect, request
+from reel_attribution import build_reel_attribution, is_reel_tracking_id
 
 app = Flask(__name__)
 
@@ -260,21 +261,23 @@ def _log_event(tracking_id: str, event: str):
 
 # ── Stats ─────────────────────────────────────────────────────────────────────
 
-def _load_all_rows() -> list[dict]:
-    """Load all rows from GitHub CSV."""
-    _flush_buffer()  # make sure buffer is flushed first
+def _load_all_rows(*, strict: bool = False) -> list[dict]:
+    """Load persisted rows. Strict analytics never mislabels unreadable data zero."""
+    _flush_buffer()  # preserve historical stats behavior
     try:
-        content, _ = _get_remote_csv()
-    except RemoteFetchError as e:
-        print(f"[tracker] stats fetch failed: {e}")
-        return []
-    rows = []
-    try:
-        reader = csv.DictReader(io.StringIO(content))
+        content, sha = _get_remote_csv()
+        reader = csv.DictReader(io.StringIO(content), strict=strict)
+        if strict and (not sha or reader.fieldnames != CSV_HEADERS):
+            raise RemoteFetchError("tracking ledger missing or schema mismatch")
         rows = list(reader)
-    except Exception:
-        pass
-    return rows
+        if strict and any(None in row or any(value is None for value in row.values()) for row in rows):
+            raise RemoteFetchError("tracking ledger contains malformed rows")
+        return rows
+    except (RemoteFetchError, csv.Error, UnicodeError, ValueError) as e:
+        print(f"[tracker] stats fetch failed: {type(e).__name__}")
+        if strict:
+            raise RemoteFetchError("tracking ledger unavailable") from e
+        return []
 
 
 def _build_stats(rows: list[dict]) -> dict:
@@ -285,6 +288,10 @@ def _build_stats(rows: list[dict]) -> dict:
     opens_today = clicks_today = total_opens = total_clicks = 0
 
     for row in rows:
+        # Reels have an independent attribution schema. Mixing them into email
+        # stage/county/trade stats produces false stages and crawler-driven clicks.
+        if is_reel_tracking_id(row.get("tracking_id")):
+            continue
         evt  = row.get("event", "")
         st   = row.get("send_type", "unknown") or "unknown"
         co   = row.get("county", "") or ""
@@ -316,6 +323,7 @@ def _build_stats(rows: list[dict]) -> dict:
         "by_send_type":  dict(by_send_type),
         "by_county":     dict(by_county),
         "by_trade":      dict(by_trade),
+        "reel_attribution": build_reel_attribution(rows),
     }
 
 
@@ -361,9 +369,11 @@ def click(tracking_id: str):
 
 @app.route("/stats_json")
 def stats_json():
-    rows  = _load_all_rows()
-    stats = _build_stats(rows)
-    return jsonify(stats)
+    try:
+        rows = _load_all_rows(strict=True)
+    except RemoteFetchError:
+        return jsonify({"reel_attribution": {"status": "unavailable"}, "error": "tracking ledger unavailable"}), 503
+    return jsonify(_build_stats(rows))
 
 
 @app.route("/stats")
