@@ -38,6 +38,7 @@ from urllib.parse import urlparse
 import requests
 from flask import Flask, Response, jsonify, redirect, request
 import privacy
+import readiness
 from reel_attribution import build_reel_attribution, is_reel_tracking_id
 
 app = Flask(__name__)
@@ -124,7 +125,8 @@ class RemoteFetchError(RuntimeError):
 def _get_remote_csv(path: str | None = None) -> tuple[str, str]:
     """Fetch current CSV from GitHub. Returns (content_str, sha).
 
-    Only a genuine 404 yields an empty/new file. Any other failure, or any
+    A missing ledger (404) is refused: a token without access also returns 404,
+    and writing a fresh file would erase history. Any other failure, or any
     response whose body does not match the size GitHub reports, raises
     RemoteFetchError so callers abort instead of overwriting history.
     """
@@ -135,8 +137,7 @@ def _get_remote_csv(path: str | None = None) -> tuple[str, str]:
     except Exception as e:
         raise RemoteFetchError(f"GitHub fetch error: {e}") from e
     if r.status_code == 404:
-        # File doesn't exist yet — create with headers
-        return ",".join(CSV_HEADERS) + "\n", ""
+        raise RemoteFetchError("ledger missing or not accessible")
     if r.status_code != 200:
         raise RemoteFetchError(f"GitHub fetch status {r.status_code}")
     data = r.json()
@@ -496,7 +497,7 @@ def _persist_sendgrid_events(events: list[dict]) -> None:
     for row in existing_rows:
         writer.writerow(row)
     for event in events:
-        event_id = str(event.get("sg_event_id") or "")
+        event_id = privacy.provider_id(event.get("sg_event_id"))
         if event_id and event_id in known:
             continue
         email = str(event.get("email") or "").strip().lower()
@@ -563,12 +564,13 @@ def sendgrid_events():
                    "group_resubscribe", "open", "click"}
         filtered = [e for e in events if isinstance(e, dict) and e.get("event") in allowed]
         with _sendgrid_lock:
-            _persist_sendgrid_events(filtered)
             from sendgrid_suppression import build_suppression_rows, SUPPRESSION_PATH
             current, sha = _get_remote_csv(SUPPRESSION_PATH)
             updated = build_suppression_rows(filtered, current)
             if updated != current and not _push_csv(updated, sha, SUPPRESSION_PATH):
                 raise RuntimeError("SendGrid suppression persistence failed")
+            # Opt-outs are durable first; telemetry follows and may be retried.
+            _persist_sendgrid_events(filtered)
         return jsonify({"accepted": len(filtered)}), 200
     except Exception as exc:
         print(f"[sendgrid] webhook processing failed: {exc}")
@@ -591,6 +593,11 @@ def _background_flusher():
         _maybe_flush()
 
 threading.Thread(target=_background_flusher, daemon=True).start()
+
+_PROBE_REPO = os.environ.get("CUSTODY_PROBE_REPO", "")
+if _PROBE_REPO and GITHUB_TOKEN:
+    threading.Thread(target=lambda: print(readiness.probe(_PROBE_REPO, _github_headers()), flush=True),
+                     daemon=True).start()
 
 
 if __name__ == "__main__":

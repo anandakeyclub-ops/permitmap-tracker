@@ -60,3 +60,56 @@ def test_rejected_push_keeps_pending_rows(monkeypatch):
     app._flush_buffer()
     assert app._buffer == [{"event": "open"}]
     app._buffer.clear()
+
+
+def test_arbitrary_identifiers_and_ipv6_are_redacted():
+    for value in ("2001:db8::1", "a.person", "x@y", "203.0.113.9", "a%40b"):
+        assert privacy.identifier(value) == "redacted", value
+    assert privacy.identifier("42_followup_st_lucie_roofing__v2") == "42_followup_st_lucie_roofing__v2"
+    assert privacy.event_name("person@example.com") == "other"
+    assert privacy.url("https://permitmap.org/u/abc123?x=1") == "https://permitmap.org"
+
+
+def test_missing_suppression_ledger_blocks_every_write(monkeypatch):
+    writes = []
+    monkeypatch.setattr(app, "_verify_sendgrid_signature", lambda payload: True)
+    monkeypatch.setattr(app, "_get_remote_csv", lambda path=None: (_ for _ in ()).throw(app.RemoteFetchError("missing")))
+    monkeypatch.setattr(app, "_push_csv", lambda *a: writes.append(a) or True)
+    res = app.app.test_client().post("/api/webhooks/sendgrid/events",
+                                     json=[{"event": "unsubscribe", "email": "a@b.co", "sg_event_id": "e9"}])
+    assert res.status_code == 500 and writes == []
+
+
+def test_suppression_is_written_before_telemetry_and_retry_dedups(monkeypatch):
+    files = {"sendgrid_suppressions.csv": "", "sendgrid_events.csv": ""}
+    order = []
+
+    def push(content, sha, path=None):
+        order.append(path)
+        if path == "sendgrid_events.csv" and order.count(path) == 1:
+            return False
+        files[path] = content
+        return True
+
+    monkeypatch.setattr(app, "_verify_sendgrid_signature", lambda payload: True)
+    monkeypatch.setattr(app, "_get_remote_csv", lambda path=None: (files[path], "s"))
+    monkeypatch.setattr(app, "_push_csv", push)
+    client = app.app.test_client()
+    batch = [{"event": "unsubscribe", "email": "a@b.co", "sg_event_id": "e9"}]
+    post = lambda: client.post("/api/webhooks/sendgrid/events", json=batch).status_code
+    assert post() == 500 and order[0] == "sendgrid_suppressions.csv"
+    assert email_hash("a@b.co") in files["sendgrid_suppressions.csv"]
+    assert post() == 200 and post() == 200
+    assert files["sendgrid_events.csv"].count("e9") == 1
+
+
+def test_readiness_probe_reports_codes_only(monkeypatch):
+    import readiness
+
+    class R:
+        status_code = 404
+
+    monkeypatch.setattr(readiness.requests, "get", lambda *a, **k: R())
+    monkeypatch.setattr(readiness.requests, "put", lambda *a, **k: R())
+    out = readiness.probe("owner/private", {"Authorization": "token SECRET"})
+    assert "SECRET" not in out and "ledgers=[404, 404, 404]" in out

@@ -38,7 +38,7 @@ def build_suppression_rows(events: list[dict], existing_csv: str = "") -> str:
             "email_hash": h,
             "reason": reason,
             "event": event,
-            "sg_event_id": str(e.get("sg_event_id") or ""),
+            "sg_event_id": privacy.provider_id(e.get("sg_event_id")),
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
     out = io.StringIO()
