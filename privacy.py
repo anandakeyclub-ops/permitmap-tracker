@@ -50,7 +50,7 @@ def identifier(value: object) -> str:
 def provider_id(value: object) -> str:
     """Provider message/event IDs, needed for de-duplication."""
     text = str(value or "")
-    return text if _PROVIDER_ID.fullmatch(text) else "redacted"
+    return text if _PROVIDER_ID.fullmatch(text) and not _IPV4.search(text) else "redacted"
 
 
 def event_name(value: object) -> str:

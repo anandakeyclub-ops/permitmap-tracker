@@ -57,6 +57,7 @@ def big_ledger(n_bytes):
 
 
 def post(client, gh, events, monkeypatch):
+    monkeypatch.setattr(A, "GITHUB_TOKEN", "synthetic-offline-test-token")
     gh.files.setdefault("sendgrid_suppressions.csv", (b"email_hash,reason,event,sg_event_id,updated_at\r\n", "sha0"))
     monkeypatch.setattr(A.requests, "get", gh.get)
     monkeypatch.setattr(A.requests, "put", gh.put)

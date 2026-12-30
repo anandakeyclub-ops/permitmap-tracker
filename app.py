@@ -587,7 +587,7 @@ def _persist_sendgrid_events(events: list[dict]) -> None:
             continue
         email = str(event.get("email") or "").strip().lower()
         writer.writerow(privacy.sendgrid_row({
-            "timestamp": event.get("timestamp", ""),
+            "timestamp": str(event.get("timestamp", "")) if str(event.get("timestamp", "")).isdigit() else "",
             "event": event.get("event", ""),
             "email_hash": hashlib.sha256(email.encode("utf-8")).hexdigest() if email else "",
             "sg_event_id": event_id,
