@@ -88,6 +88,16 @@ GITHUB_REPO   = os.environ.get("GITHUB_REPO", "anandakeyclub-ops/permitmap-track
 GITHUB_BRANCH = os.environ.get("GITHUB_BRANCH", "main")
 GITHUB_PATH   = "tracking.csv"
 CUSTODY_MODE = os.environ.get("TRACKER_CUSTODY_MODE", "legacy")
+TRACKER_ROLE = os.environ.get("TRACKER_ROLE", "writer")
+if TRACKER_ROLE not in {"writer", "compatibility_alias"}:
+    raise RuntimeError("invalid tracker service role")
+if TRACKER_ROLE == "compatibility_alias":
+    # A legacy public hostname may route safe GETs, but must never become a
+    # second credential-bearing writer or claim custody readiness.
+    if GITHUB_TOKEN or CUSTODY_MODE != "legacy" or os.environ.get("CUSTODY_PROBE_REPO"):
+        raise RuntimeError("compatibility alias must not have writer admission")
+    from compatibility_alias import handle_alias_request
+    app.before_request(handle_alias_request)
 if CUSTODY_MODE not in {"legacy", "dual", "private"}:
     raise RuntimeError("invalid tracker custody mode")
 if CUSTODY_MODE == "dual" and (GITHUB_REPO != custody.PUBLIC or GITHUB_BRANCH != "main" or not GITHUB_TOKEN):
@@ -792,7 +802,8 @@ def _background_flusher():
         time.sleep(60)
         _maybe_flush()
 
-threading.Thread(target=_background_flusher, daemon=True).start()
+if TRACKER_ROLE == "writer":
+    threading.Thread(target=_background_flusher, daemon=True).start()
 
 _PROBE_REPO = os.environ.get("CUSTODY_PROBE_REPO", "")
 _custody_ready = False
@@ -809,9 +820,9 @@ def _start_custody():
         print(f"[custody] startup not ready: {type(exc).__name__}", flush=True)
 
 
-if CUSTODY_MODE in {"dual", "private"}:
+if TRACKER_ROLE == "writer" and CUSTODY_MODE in {"dual", "private"}:
     threading.Thread(target=_start_custody, daemon=True).start()
-if _PROBE_REPO and GITHUB_TOKEN and CUSTODY_MODE != "private":
+if TRACKER_ROLE == "writer" and _PROBE_REPO and GITHUB_TOKEN and CUSTODY_MODE != "private":
     threading.Thread(target=lambda: print(readiness.probe(_PROBE_REPO, _github_headers()), flush=True),
                      daemon=True).start()
 
