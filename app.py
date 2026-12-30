@@ -30,6 +30,7 @@ import threading
 import hashlib
 import time
 from collections import defaultdict
+from html import escape
 from datetime import date, datetime
 from pathlib import Path
 
@@ -241,6 +242,7 @@ def _custody_write(repo, path, content, expected):
 
 _custody = custody.DualLedger(_custody_read, _custody_write)
 _dual_flush_lock = threading.Lock()
+_legacy_flush_lock = threading.Lock()
 _dual_batch = None
 
 
@@ -267,10 +269,20 @@ def _dual_flush():
 
 
 def _flush_buffer():
-    """Append buffered rows to GitHub CSV."""
-    global _last_flush
+    """Serialize legacy flushes; dual mode already has a transaction lock."""
     if CUSTODY_MODE == "dual":
         return _dual_flush()
+    if not _legacy_flush_lock.acquire(blocking=False):
+        return
+    try:
+        return _legacy_flush_buffer()
+    finally:
+        _legacy_flush_lock.release()
+
+
+def _legacy_flush_buffer():
+    """Append buffered rows to GitHub CSV."""
+    global _last_flush
     with _buffer_lock:
         if not _buffer:
             _last_flush = time.time()
@@ -348,23 +360,62 @@ def _log_event(tracking_id: str, event: str):
 
 # ── Stats ─────────────────────────────────────────────────────────────────────
 
-def _load_all_rows(*, strict: bool = False) -> list[dict]:
-    """Load persisted rows. Strict analytics never mislabels unreadable data zero."""
-    _flush_buffer()  # preserve historical stats behavior
+def _read_snapshot(path):
+    """Read a validated ledger without reconciling, flushing or writing."""
+    if CUSTODY_MODE == "dual":
+        private, ps = _custody_read(custody.PRIVATE, path)
+        public, qs = _custody_read(custody.PUBLIC, path)
+        pnew, qnew = custody.targets(path, private, public)
+        if not ps or not qs or pnew != private or qnew != public:
+            raise RemoteFetchError("custody reconciliation pending")
+        return private, ps
+    if path == GITHUB_PATH:
+        return _get_remote_csv()
+    return _get_remote_csv(path)
+
+
+def _pending_tracking():
+    with _buffer_lock:
+        return bool(_buffer or _dual_batch is not None or _custody.pending_tracking is not None)
+
+
+def _load_all_rows(*, strict: bool = True) -> list[dict]:
+    """Read a persisted snapshot only; never return zeros on failure or pending writes."""
+    lock = _dual_flush_lock if CUSTODY_MODE == "dual" else _legacy_flush_lock
+    if not lock.acquire(blocking=False):
+        raise RemoteFetchError("tracking flush in progress")
     try:
-        content, sha = _get_remote_csv()
-        reader = csv.DictReader(io.StringIO(content), strict=strict)
-        if strict and (not sha or reader.fieldnames != CSV_HEADERS):
+        if _pending_tracking():
+            raise RemoteFetchError("tracking persistence pending")
+        content, sha = _read_snapshot(GITHUB_PATH)
+        reader = csv.DictReader(io.StringIO(content), strict=True)
+        if not sha or reader.fieldnames != CSV_HEADERS:
             raise RemoteFetchError("tracking ledger missing or schema mismatch")
         rows = list(reader)
-        if strict and any(None in row or any(value is None for value in row.values()) for row in rows):
+        if any(None in row or any(value is None for value in row.values()) for row in rows):
             raise RemoteFetchError("tracking ledger contains malformed rows")
+        if _pending_tracking():
+            raise RemoteFetchError("tracking persistence pending")
         return rows
-    except (RemoteFetchError, custody.CustodyError, requests.RequestException, csv.Error, UnicodeError, ValueError) as e:
-        print(f"[tracker] stats fetch failed: {type(e).__name__}")
-        if strict:
-            raise RemoteFetchError("tracking ledger unavailable") from e
-        return []
+    except (RemoteFetchError, custody.CustodyError, requests.RequestException, csv.Error, UnicodeError, ValueError) as exc:
+        print(f"[tracker] stats fetch unavailable: {type(exc).__name__}", flush=True)
+        raise RemoteFetchError("tracking ledger unavailable") from exc
+    finally:
+        lock.release()
+
+
+def _stats_unavailable():
+    return {"Cache-Control": "no-store", "Retry-After": "60"}
+
+
+def _snapshot_stats(rows):
+    result = _build_stats(rows)
+    result["source_status"] = {
+        "status": "verified_persisted_snapshot",
+        "custody_mode": CUSTODY_MODE,
+        "read_at": datetime.utcnow().isoformat() + "Z",
+    }
+    return result
 
 
 def _build_stats(rows: list[dict]) -> dict:
@@ -459,14 +510,17 @@ def stats_json():
     try:
         rows = _load_all_rows(strict=True)
     except RemoteFetchError:
-        return jsonify({"reel_attribution": {"status": "unavailable"}, "error": "tracking ledger unavailable"}), 503
-    return jsonify(_build_stats(rows))
+        return jsonify({"source_status": {"status": "unavailable"}, "reel_attribution": {"status": "unavailable"}, "error": "tracking ledger unavailable"}), 503, _stats_unavailable()
+    return jsonify(_snapshot_stats(rows)), 200, {"Cache-Control": "no-store"}
 
 
 @app.route("/stats")
 def stats():
-    rows  = _load_all_rows()
-    data  = _build_stats(rows)
+    try:
+        rows = _load_all_rows(strict=True)
+    except RemoteFetchError:
+        return Response("<!doctype html><title>PermitMap Tracker unavailable</title><h1>Tracking data unavailable</h1><p>The verified ledger cannot be read or persistence is pending. Retry later; no counts are available.</p>", status=503, mimetype="text/html", headers=_stats_unavailable())
+    data = _snapshot_stats(rows)
     today = date.today().strftime("%B %d, %Y")
 
     stage_rows = ""
@@ -474,7 +528,7 @@ def stats():
         total = counts["opens"] + counts["clicks"]
         if total:
             stage_rows += (
-                f"<tr><td>{stage}</td>"
+                f"<tr><td>{escape(stage)}</td>"
                 f"<td style='text-align:right'>{counts['opens']}</td>"
                 f"<td style='text-align:right'>{counts['clicks']}</td></tr>"
             )
@@ -483,7 +537,7 @@ def stats():
     for county, counts in sorted(data["by_county"].items(), key=lambda x: -x[1]["opens"]):
         if counts["opens"] or counts["clicks"]:
             county_rows += (
-                f"<tr><td>{county.replace('_',' ').title()}</td>"
+                f"<tr><td>{escape(county.replace('_',' ').title())}</td>"
                 f"<td style='text-align:right'>{counts['opens']}</td>"
                 f"<td style='text-align:right'>{counts['clicks']}</td></tr>"
             )
@@ -513,7 +567,7 @@ def stats():
 </style></head>
 <body>
 <h1>PermitMap Tracker</h1>
-<div class="sub">Live email tracking — {today} &nbsp;·&nbsp; <a href="/stats_json">JSON API</a></div>
+<div class="sub">Verified persisted snapshot — {today} &nbsp;·&nbsp; <a href="/stats_json">JSON API</a></div>
 
 <div class="cards">
   <div class="card"><div class="num">{data['today_opens']}</div><div class="lbl">Opens Today</div></div>
@@ -539,14 +593,28 @@ def stats():
   Repo: {GITHUB_REPO}
 </p>
 </body></html>"""
-    return html
+    return Response(html, mimetype="text/html", headers={"Cache-Control": "no-store"})
 
 
 @app.route("/flush")
 def flush():
     """Manual flush endpoint — call to force persist buffer to GitHub."""
     _flush_buffer()
-    return jsonify({"status": "flushed", "timestamp": datetime.utcnow().isoformat()})
+    lock = _dual_flush_lock if CUSTODY_MODE == "dual" else _legacy_flush_lock
+    if not lock.acquire(blocking=False):
+        return jsonify({"status": "pending"}), 503, _stats_unavailable()
+    try:
+        if _pending_tracking():
+            return jsonify({"status": "pending"}), 503, _stats_unavailable()
+        # A failed dual reconciliation can leave no pending local rows. Verify
+        # read-only parity before acknowledging the flush.
+        if CUSTODY_MODE == "dual":
+            _read_snapshot(GITHUB_PATH)
+        return jsonify({"status": "flushed", "timestamp": datetime.utcnow().isoformat()})
+    except (RemoteFetchError, custody.CustodyError, requests.RequestException, csv.Error, UnicodeError, ValueError):
+        return jsonify({"status": "unavailable"}), 503, _stats_unavailable()
+    finally:
+        lock.release()
 
 
 
@@ -673,9 +741,34 @@ def healthz():
     return jsonify({"status": "ok", "buffer": len(_buffer) + len(_dual_batch or []), "repo": GITHUB_REPO, "custody_mode": CUSTODY_MODE, "custody_ready": _custody_ready})
 
 
+@app.route("/readinessz")
+def readinessz():
+    """Dependency readiness, distinct from process liveness; no mutations."""
+    if not GITHUB_TOKEN:
+        return jsonify({"status": "unavailable", "custody_mode": CUSTODY_MODE}), 503, _stats_unavailable()
+    lock = _dual_flush_lock if CUSTODY_MODE == "dual" else _legacy_flush_lock
+    if not lock.acquire(blocking=False):
+        return jsonify({"status": "unavailable", "custody_mode": CUSTODY_MODE}), 503, _stats_unavailable()
+    try:
+        if _pending_tracking():
+            raise RemoteFetchError("tracking persistence pending")
+        for path in (custody.SUPPRESSION, custody.EVENT, custody.TRACK):
+            content, sha = _read_snapshot(path)
+            if not sha:
+                raise RemoteFetchError("missing snapshot identity")
+            custody.rows(path, content)
+        if _pending_tracking():
+            raise RemoteFetchError("tracking persistence pending")
+        return jsonify({"status": "ready", "custody_mode": CUSTODY_MODE}), 200, {"Cache-Control": "no-store"}
+    except (RemoteFetchError, custody.CustodyError, requests.RequestException, csv.Error, UnicodeError, ValueError):
+        return jsonify({"status": "unavailable", "custody_mode": CUSTODY_MODE}), 503, _stats_unavailable()
+    finally:
+        lock.release()
+
+
 @app.route("/")
 def index():
-    return redirect("/stats")
+    return redirect("/healthz")
 
 
 # ── Background flush thread ───────────────────────────────────────────────────
