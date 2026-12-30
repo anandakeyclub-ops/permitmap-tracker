@@ -1862,3 +1862,4 @@ timestamp,event,tracking_id,contractor_id,send_type,county,trade,ip,user_agent
 2026-12-27 00:19:34,open,ctr_3945e2c39d15_followup_2_miami_dade_general_contractor__v1,ctr,3945e2c39d15,followup,2_miami_dade_general_contractor__v1,"140.248.44.1, 172.71.146.171",Mozilla/5.0
 2026-12-30 04:08:23,click,reel_v1_permitbreakdownreel_record_0ee627cfb5933d90,reel,v1,permitbreakdownreel,record_0ee627cfb5933d90,"69.171.230.4, 104.22.72.25",facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)
 2026-12-30 04:08:27,click,reel_v1_permitbreakdownreel_record_0ee627cfb5933d90,reel,v1,permitbreakdownreel,record_0ee627cfb5933d90,"173.252.69.37, 172.71.147.28",facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)
+2026-12-30 04:09:08,click,reel_v1_permitbreakdownreel_record_0ee627cfb5933d90,reel,v1,permitbreakdownreel,record_0ee627cfb5933d90,"173.252.69.16, 172.71.147.55",facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)
