@@ -1,0 +1,182 @@
+name: Guarded privacy history ref rewrite
+on:
+  push:
+    branches: [privacy-history-executor-20261230]
+    paths: ['.github/workflows/guarded-history-rewrite.yml']
+permissions:
+  contents: write
+concurrency:
+  group: permitmap-privacy-history-rewrite
+  cancel-in-progress: false
+jobs:
+  rehearsal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      GIT_TERMINAL_PROMPT: '0'
+    steps:
+      - name: Install pinned rewrite tool
+        run: python -m pip install --disable-pip-version-check git-filter-repo==2.47.0
+      - name: Verify rewrite and atomically publish leased refs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          python - <<'PY'
+          import csv, io, hashlib, json, os, pathlib, re, subprocess, sys, tempfile
+          
+          SOURCE = "https://github.com/anandakeyclub-ops/permitmap-tracker.git"
+          NAMES = {"tracking.csv", "sendgrid_events.csv", "sendgrid_suppressions.csv"}
+          NAME_BYTES = {n.encode() for n in NAMES}
+          def run(*args, cwd=None):
+              return subprocess.check_output(args, cwd=cwd, stderr=subprocess.DEVNULL)
+          def refs(repo):
+              return run("git", "for-each-ref", "--format=%(refname)", cwd=repo).decode().splitlines()
+          def tree_digest(repo, ref):
+              entries = run("git", "ls-tree", "-r", "-z", ref, cwd=repo).split(b"\0")
+              stable = []
+              media = 0
+              for e in entries:
+                  if not e:
+                      continue
+                  meta, path = e.split(b"\t", 1)
+                  if path.rsplit(b"/", 1)[-1] in NAME_BYTES:
+                      continue
+                  stable.append(e)
+                  if path.lower().endswith((b".mp4",b".jpg",b".jpeg",b".png",b".webp",b".gif",b".mov",b".mp3",b".wav")):
+                      media += 1
+              return hashlib.sha256(b"\0".join(stable)).hexdigest(), len(stable), media
+          def historical_paths(repo):
+              # Names only; never emit unknown paths or blob contents.
+              entries = run("git", "log", "--all", "--format=", "--name-only", "-z", "--no-renames", cwd=repo).split(b"\0")
+              paths = {p.strip(b"\n") for p in entries if p.strip(b"\n")}
+              matching = {p for p in paths if p.rsplit(b"/", 1)[-1] in NAME_BYTES}
+              # Report possible aliases separately; don't silently purge unrelated files.
+              aliases = {p for p in paths if p not in matching and
+                         re.search(rb"(?:track(?:ing|er)|sendgrid|suppression|webhook|bounce|opt.?out)", p.rsplit(b"/",1)[-1], re.I) and
+                         re.search(rb"\.(?:csv|tsv|jsonl|ndjson|bak|log)(?:\.(?:gz|zip|bak))?$", p, re.I)}
+              return len(matching), len(aliases)
+          with tempfile.TemporaryDirectory(prefix="custody-rehearsal-") as work:
+              repo = pathlib.Path(work) / "mirror.git"
+              subprocess.run(["git", "clone", "--mirror", "--quiet", SOURCE, str(repo)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+              before_refs = refs(repo)
+              main = run("git", "rev-parse", "refs/heads/main", cwd=repo).decode().strip()
+              before = {r: tree_digest(repo, r) for r in before_refs if r.startswith(("refs/heads/","refs/tags/"))}
+              if main!="ddfd893031364d7d667e088b1a6ce644a36aa45a":
+                  raise SystemExit("Main changed after approved runtime reconciliation; no ref write")
+              expected_projection={"tracking.csv":"4dae84a8a29feffc36c288e728060b0129ad465d",
+                  "sendgrid_events.csv":"dc707ba96cd4598afe575e194a81d31144bd51ac",
+                  "sendgrid_suppressions.csv":"810d93baebe7525d739e92ca4118244cd8497c39"}
+              for name,sha in expected_projection.items():
+                  assert run("git","rev-parse","refs/heads/main:"+name,cwd=repo).decode().strip()==sha, "Public projection drift; no ref write"
+              old_tips={ref:run("git","rev-parse",ref,cwd=repo).decode().strip()
+                        for ref in before_refs if ref.startswith(("refs/heads/","refs/tags/"))}
+              original_main_tree=run("git","rev-parse","refs/heads/main^{tree}",cwd=repo).decode().strip()
+              projections={}
+              for name in NAMES:
+                  value=run("git","show","refs/heads/main:"+name,cwd=repo)
+                  assert not re.search(rb"@|%40|%2540|(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])",value,re.I)
+                  records=list(csv.DictReader(io.StringIO(value.decode("utf-8")),strict=True))
+                  assert records and not any(row.get("ip","") or None in row or any(v is None for v in row.values()) for row in records)
+                  projections[name]=value
+              source_paths, possible_aliases = historical_paths(repo)
+              print(json.dumps({"stage":"source", "main":main,"all_refs":len(before_refs),
+                   "branches":sum(r.startswith("refs/heads/") for r in before_refs),
+                   "tags":sum(r.startswith("refs/tags/") for r in before_refs),
+                   "pull_refs":sum(r.startswith("refs/pull/") for r in before_refs),
+                   "known_sensitive_paths":source_paths,"possible_alias_paths":possible_aliases}), flush=True)
+              if source_paths < 3:
+                  raise SystemExit("Expected ledger history not found; rehearsal refused")
+              command = ["git","filter-repo","--sensitive-data-removal","--invert-paths","--use-base-name"]
+              for name in sorted(NAMES):
+                  command += ["--path",name]
+              result = subprocess.run(command, cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+              if result.returncode:
+                  # Never print unsanitized git/filter output.
+                  raise SystemExit("Rehearsal filter failed, exit %d" % result.returncode)
+              after_refs = refs(repo)
+              after = {r: tree_digest(repo, r) for r in after_refs if r.startswith(("refs/heads/","refs/tags/"))}
+              paths_after, aliases_after = historical_paths(repo)
+              changed_file = repo / "filter-repo" / "changed-refs"
+              changed_refs = changed_file.read_text().splitlines() if changed_file.exists() else []
+              first_file = repo / "filter-repo" / "first-changed-commits"
+              first = first_file.read_text().splitlines() if first_file.exists() else []
+              first = [s for s in first if re.fullmatch(r"[0-9a-f]{40}", s)]
+              if not first:
+                  lines=result.stdout.decode("utf-8","replace").splitlines()
+                  for i,line in enumerate(lines):
+                      if "NOTE: First Changed Commit(s)" in line:
+                          for next_line in lines[i+1:]:
+                              value=next_line.strip()
+                              if re.fullmatch(r"[0-9a-f]{40}",value):
+                                  first.append(value)
+                              else:
+                                  break
+              orphan_lfs_note=b"There were LFS Objects Orphaned" in result.stdout
+              parity = before == after
+              print(json.dumps({"stage":"rehearsal", "remaining_known_sensitive_paths":paths_after,
+                  "possible_alias_paths":aliases_after, "all_branch_tag_nonledger_trees_equal":parity,
+                  "verified_branch_tag_trees":len(after),"main_preserved_media_objects":after.get("refs/heads/main",("",0,0))[2],
+                  "affected_ref_count":len(changed_refs),"affected_pull_refs":sum(r.startswith("refs/pull/") for r in changed_refs),
+                  "first_changed_commits":first, "orphan_lfs_note":orphan_lfs_note, "pushed":False, "uploaded_artifacts":False}), flush=True)
+              if paths_after or not parity or not first:
+                  raise SystemExit("Rehearsal acceptance failed")
+              # Restore ONLY the already-minimized current compatibility snapshots.
+              # This is scratch-only; exact original main tree proves public URL and media parity.
+              rewritten_main=run("git","rev-parse","refs/heads/main",cwd=repo).decode().strip()
+              env={**os.environ,"GIT_INDEX_FILE":str(pathlib.Path(work)/"projection.index"),
+                   "GIT_AUTHOR_NAME":"Privacy rehearsal","GIT_AUTHOR_EMAIL":"privacy-rehearsal@users.noreply.github.com",
+                   "GIT_COMMITTER_NAME":"Privacy rehearsal","GIT_COMMITTER_EMAIL":"privacy-rehearsal@users.noreply.github.com"}
+              def local(*args,input=None):
+                  return subprocess.check_output(args,cwd=repo,env=env,input=input,stderr=subprocess.DEVNULL)
+              local("git","read-tree",rewritten_main)
+              for name,value in sorted(projections.items()):
+                  blob=local("git","hash-object","-w","--stdin",input=value).decode().strip()
+                  local("git","update-index","--add","--cacheinfo","100644,"+blob+","+name)
+              restored_tree=local("git","write-tree").decode().strip()
+              assert restored_tree==original_main_tree, "compatibility/media tree drift"
+              new_main=local("git","commit-tree",restored_tree,"-p",rewritten_main,input=b"Restore current minimized compatibility ledgers\n").decode().strip()
+              local("git","update-ref","refs/heads/main",new_main,rewritten_main)
+              for name,value in projections.items():
+                  assert run("git","show","refs/heads/main:"+name,cwd=repo)==value
+                  assert len(run("git","log","--all","--format=%H","--",name,cwd=repo).splitlines())==1
+              print(json.dumps({"stage":"compatibility","main_full_tree_byte_exact":True,"current_minimized_files_restored":3,"historical_ledger_path_commits_remaining":3,"rewritten_main":new_main,"pushed":False}),flush=True)
+              # No public mutation above this line. Check every mutable ref again;
+              # atomically lease all refs, so a concurrent legacy projection or branch
+              # update cannot be lost. Immutable PR refs require GitHub Support.
+              def remote_tips():
+                  lines=run("git","ls-remote","--refs",SOURCE,cwd=repo).decode().splitlines()
+                  return {ref:sha for sha,ref in (line.split("\t",1) for line in lines)
+                          if ref.startswith(("refs/heads/","refs/tags/"))}
+              if remote_tips()!=old_tips:
+                  raise SystemExit("Remote refs drifted; no push attempted")
+              new_tips={ref:run("git","rev-parse",ref,cwd=repo).decode().strip() for ref in old_tips}
+              assert new_tips["refs/heads/main"]==new_main
+              assert all(old_tips[r]!=new_tips[r] for r in old_tips), "Unexpected untouched history ref"
+              auth=pathlib.Path(work)/"git-askpass"
+              auth.write_text('#!/bin/sh\ncase "$1" in *Username*) printf "%s\\n" x-access-token;; *) printf "%s\\n" "$GH_TOKEN";; esac\n')
+              auth.chmod(0o700)
+              assert os.environ.get("GH_TOKEN"), "Native repository write credential unavailable"
+              penv={**os.environ,"GIT_ASKPASS":str(auth),"GIT_TERMINAL_PROMPT":"0"}
+              args=["git","-c","credential.helper=","push","--atomic","--porcelain"]
+              args += ["--force-with-lease="+r+":"+old_tips[r] for r in sorted(old_tips)]
+              args += [SOURCE] + [new_tips[r]+":"+r for r in sorted(old_tips)]
+              result=subprocess.run(args,cwd=repo,env=penv,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+              if result.returncode:
+                  lowered=result.stdout.lower()
+                  hint=next((key for key,pattern in [("lease/stale",b"stale info"),("ref protection",b"protected branch"),
+                      ("workflow permission",b"workflow"),("permission",b"permission"),("authentication",b"authentication"),
+                      ("atomic refusal",b"atomic")] if pattern in lowered),"git push rejected")
+                  print(json.dumps({"stage":"atomic_push","success":False,"reason_class":hint,"exit":result.returncode}),flush=True)
+                  raise SystemExit("Atomic rewrite rejected; do not retry without new evidence")
+              observed=remote_tips()
+              if observed!=new_tips:
+                  print(json.dumps({"stage":"atomic_push","success":True,"post_push_exact_ref_parity":False,"new_main":new_main}),flush=True)
+                  raise SystemExit("Post-push drift; inspect without replay")
+              affected_prs={r.split("/")[2] for r in changed_refs if r.startswith("refs/pull/") and len(r.split("/"))>2}
+              print(json.dumps({"stage":"atomic_push","success":True,"post_push_exact_ref_parity":True,
+                  "rewritten_mutable_refs":len(new_tips),"new_main":new_main,"first_changed_commits":first,
+                  "affected_pr_refs":sum(r.startswith("refs/pull/") for r in changed_refs),"affected_pr_count":len(affected_prs),
+                  "current_main_tree_unchanged":True,"orphan_lfs_note":orphan_lfs_note,
+                  "github_support_cache_removal_still_required":True}),flush=True)
+          PY
