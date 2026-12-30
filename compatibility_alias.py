@@ -29,6 +29,13 @@ def handle_alias_request():
     stats_route = request.endpoint in {"stats", "stats_json"}
     if (event_route and method == "GET") or (stats_route and method in {"GET", "HEAD"}):
         # Fixed origin; encode path as a path, never as an arbitrary URL.
+        # Browsers normalize literal and percent-decoded traversal segments.
+        # Reject ambiguous path syntax before constructing any Location so a
+        # click/pixel URL cannot normalize into canonical /flush or a webhook.
+        if (any(part in {"", ".", ".."} for part in path.split("/")[1:])
+                or "%" in path or "\\" in path
+                or any(ord(ch) < 32 or ord(ch) == 127 for ch in path)):
+            return jsonify(status="invalid_path"), 400, headers
         target = CANONICAL_ORIGIN + quote(path, safe="/")
         if event_route and request.query_string:
             try:
