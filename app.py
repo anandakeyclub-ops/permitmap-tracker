@@ -37,6 +37,7 @@ from urllib.parse import urlparse
 
 import requests
 from flask import Flask, Response, jsonify, redirect, request
+import privacy
 from reel_attribution import build_reel_attribution, is_reel_tracking_id
 
 app = Flask(__name__)
@@ -206,7 +207,8 @@ def _flush_buffer():
         writer = csv.DictWriter(out, fieldnames=CSV_HEADERS, extrasaction="ignore")
         for row in rows_to_write:
             writer.writerow(row)
-        _push_csv(out.getvalue(), sha)
+        if not _push_csv(out.getvalue(), sha):
+            raise RuntimeError("tracking persistence failed")
     except Exception as e:
         print(f"[tracker] Flush error: {e}")
         # Put rows back in buffer so they're not lost
@@ -254,6 +256,7 @@ def _log_event(tracking_id: str, event: str):
         "ip":            request.headers.get("X-Forwarded-For", request.remote_addr or ""),
         "user_agent":    request.headers.get("User-Agent", ""),
     }
+    row = privacy.tracking_row(row)
     with _buffer_lock:
         _buffer.append(row)
     _maybe_flush()
@@ -497,7 +500,7 @@ def _persist_sendgrid_events(events: list[dict]) -> None:
         if event_id and event_id in known:
             continue
         email = str(event.get("email") or "").strip().lower()
-        writer.writerow({
+        writer.writerow(privacy.sendgrid_row({
             "timestamp": event.get("timestamp", ""),
             "event": event.get("event", ""),
             "email_hash": hashlib.sha256(email.encode("utf-8")).hexdigest() if email else "",
@@ -513,7 +516,7 @@ def _persist_sendgrid_events(events: list[dict]) -> None:
             "trade": event.get("trade", ""),
             "ip": request.headers.get("X-Forwarded-For", request.remote_addr or ""),
             "user_agent": request.headers.get("User-Agent", ""),
-        })
+        }))
         if event_id:
             known.add(event_id)
     if sha and len(out.getvalue()) < len(remote):
