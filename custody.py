@@ -175,3 +175,18 @@ class DualLedger:
             # transaction pending; on retry the already committed bytes match.
             self.reconcile(TRACK)
             self.pending_tracking = None
+
+
+class PrivateLedger(DualLedger):
+    """Explicit private-only mode: reuse CAS, monotonic suppression, replay guards.
+
+    No public fetch, fallback, reconciliation, or projection is attempted.
+    Activation requires deployment-specific consumer and credential proof.
+    """
+    def reconcile(self, path):
+        with self.lock:
+            content, sha = self.read(PRIVATE, path)
+            if not sha:
+                raise CustodyError("private ledger identity unavailable")
+            rows(path, content)
+            return content, sha
