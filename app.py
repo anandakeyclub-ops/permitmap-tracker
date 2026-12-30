@@ -88,10 +88,15 @@ GITHUB_REPO   = os.environ.get("GITHUB_REPO", "anandakeyclub-ops/permitmap-track
 GITHUB_BRANCH = os.environ.get("GITHUB_BRANCH", "main")
 GITHUB_PATH   = "tracking.csv"
 CUSTODY_MODE = os.environ.get("TRACKER_CUSTODY_MODE", "legacy")
-if CUSTODY_MODE not in {"legacy", "dual"}:
+if CUSTODY_MODE not in {"legacy", "dual", "private"}:
     raise RuntimeError("invalid tracker custody mode")
 if CUSTODY_MODE == "dual" and (GITHUB_REPO != custody.PUBLIC or GITHUB_BRANCH != "main" or not GITHUB_TOKEN):
     raise RuntimeError("dual custody requires admitted repositories, main, and credential")
+if CUSTODY_MODE == "private" and (
+    GITHUB_REPO != custody.PRIVATE or GITHUB_BRANCH != "main" or not GITHUB_TOKEN
+    or os.environ.get("TRACKER_PRIVATE_ONLY_ATTESTED") != "1"
+):
+    raise RuntimeError("private custody requires explicit attestation, private repository, main, and credential")
 
 CSV_HEADERS = ["timestamp", "event", "tracking_id", "contractor_id",
                "send_type", "county", "trade", "ip", "user_agent"]
@@ -137,7 +142,7 @@ def _get_remote_csv(path: str | None = None) -> tuple[str, str]:
     response whose body does not match the size GitHub reports, raises
     RemoteFetchError so callers abort instead of overwriting history.
     """
-    if CUSTODY_MODE == "dual":
+    if CUSTODY_MODE in {"dual", "private"}:
         return _custody.reconcile(path or GITHUB_PATH)
     url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{path or GITHUB_PATH}"
     try:
@@ -172,7 +177,7 @@ def _get_remote_csv(path: str | None = None) -> tuple[str, str]:
 
 def _push_csv(content: str, sha: str, path: str | None = None) -> bool:
     """Push updated tracking.csv to GitHub."""
-    if CUSTODY_MODE == "dual":
+    if CUSTODY_MODE in {"dual", "private"}:
         _custody.persist(path or GITHUB_PATH, content, sha)
         return True
     if not GITHUB_TOKEN:
@@ -199,6 +204,8 @@ def _push_csv(content: str, sha: str, path: str | None = None) -> bool:
 
 
 def _custody_read(repo, path):
+    if CUSTODY_MODE == "private" and repo != custody.PRIVATE:
+        raise custody.CustodyError("private custody disallows public read")
     if repo not in {custody.PRIVATE, custody.PUBLIC} or path not in custody.FIELDS:
         raise custody.CustodyError("unadmitted custody location")
     url = f"https://api.github.com/repos/{repo}/contents/{path}"
@@ -224,6 +231,8 @@ def _custody_read(repo, path):
 
 
 def _custody_write(repo, path, content, expected):
+    if CUSTODY_MODE == "private" and repo != custody.PRIVATE:
+        raise custody.CustodyError("private custody disallows public write")
     if repo not in {custody.PRIVATE, custody.PUBLIC} or path not in custody.FIELDS or not expected:
         raise custody.CustodyError("unadmitted custody update")
     url = f"https://api.github.com/repos/{repo}/contents/{path}"
@@ -240,7 +249,7 @@ def _custody_write(repo, path, content, expected):
     return sha
 
 
-_custody = custody.DualLedger(_custody_read, _custody_write)
+_custody = (custody.PrivateLedger if CUSTODY_MODE == "private" else custody.DualLedger)(_custody_read, _custody_write)
 _dual_flush_lock = threading.Lock()
 _legacy_flush_lock = threading.Lock()
 _dual_batch = None
@@ -270,7 +279,7 @@ def _dual_flush():
 
 def _flush_buffer():
     """Serialize legacy flushes; dual mode already has a transaction lock."""
-    if CUSTODY_MODE == "dual":
+    if CUSTODY_MODE in {"dual", "private"}:
         return _dual_flush()
     if not _legacy_flush_lock.acquire(blocking=False):
         return
@@ -362,6 +371,12 @@ def _log_event(tracking_id: str, event: str):
 
 def _read_snapshot(path):
     """Read a validated ledger without reconciling, flushing or writing."""
+    if CUSTODY_MODE == "private":
+        private, ps = _custody_read(custody.PRIVATE, path)
+        if not ps:
+            raise RemoteFetchError("private ledger identity unavailable")
+        custody.rows(path, private)
+        return private, ps
     if CUSTODY_MODE == "dual":
         private, ps = _custody_read(custody.PRIVATE, path)
         public, qs = _custody_read(custody.PUBLIC, path)
@@ -381,7 +396,7 @@ def _pending_tracking():
 
 def _load_all_rows(*, strict: bool = True) -> list[dict]:
     """Read a persisted snapshot only; never return zeros on failure or pending writes."""
-    lock = _dual_flush_lock if CUSTODY_MODE == "dual" else _legacy_flush_lock
+    lock = _dual_flush_lock if CUSTODY_MODE in {"dual", "private"} else _legacy_flush_lock
     if not lock.acquire(blocking=False):
         raise RemoteFetchError("tracking flush in progress")
     try:
@@ -600,7 +615,7 @@ def stats():
 def flush():
     """Manual flush endpoint — call to force persist buffer to GitHub."""
     _flush_buffer()
-    lock = _dual_flush_lock if CUSTODY_MODE == "dual" else _legacy_flush_lock
+    lock = _dual_flush_lock if CUSTODY_MODE in {"dual", "private"} else _legacy_flush_lock
     if not lock.acquire(blocking=False):
         return jsonify({"status": "pending"}), 503, _stats_unavailable()
     try:
@@ -608,7 +623,7 @@ def flush():
             return jsonify({"status": "pending"}), 503, _stats_unavailable()
         # A failed dual reconciliation can leave no pending local rows. Verify
         # read-only parity before acknowledging the flush.
-        if CUSTODY_MODE == "dual":
+        if CUSTODY_MODE in {"dual", "private"}:
             _read_snapshot(GITHUB_PATH)
         return jsonify({"status": "flushed", "timestamp": datetime.utcnow().isoformat()})
     except (RemoteFetchError, custody.CustodyError, requests.RequestException, csv.Error, UnicodeError, ValueError):
@@ -746,7 +761,7 @@ def readinessz():
     """Dependency readiness, distinct from process liveness; no mutations."""
     if not GITHUB_TOKEN:
         return jsonify({"status": "unavailable", "custody_mode": CUSTODY_MODE}), 503, _stats_unavailable()
-    lock = _dual_flush_lock if CUSTODY_MODE == "dual" else _legacy_flush_lock
+    lock = _dual_flush_lock if CUSTODY_MODE in {"dual", "private"} else _legacy_flush_lock
     if not lock.acquire(blocking=False):
         return jsonify({"status": "unavailable", "custody_mode": CUSTODY_MODE}), 503, _stats_unavailable()
     try:
@@ -794,9 +809,9 @@ def _start_custody():
         print(f"[custody] startup not ready: {type(exc).__name__}", flush=True)
 
 
-if CUSTODY_MODE == "dual":
+if CUSTODY_MODE in {"dual", "private"}:
     threading.Thread(target=_start_custody, daemon=True).start()
-if _PROBE_REPO and GITHUB_TOKEN:
+if _PROBE_REPO and GITHUB_TOKEN and CUSTODY_MODE != "private":
     threading.Thread(target=lambda: print(readiness.probe(_PROBE_REPO, _github_headers()), flush=True),
                      daemon=True).start()
 
