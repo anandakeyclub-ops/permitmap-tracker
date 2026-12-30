@@ -57,6 +57,7 @@ def big_ledger(n_bytes):
 
 
 def post(client, gh, events, monkeypatch):
+    gh.files.setdefault("sendgrid_suppressions.csv", (b"email_hash,reason,event,sg_event_id,updated_at\r\n", "sha0"))
     monkeypatch.setattr(A.requests, "get", gh.get)
     monkeypatch.setattr(A.requests, "put", gh.put)
     monkeypatch.setattr(A, "_verify_sendgrid_signature", lambda payload: True)
@@ -90,6 +91,7 @@ def test_failed_read_aborts_without_write(monkeypatch):
 def test_tracking_flush_never_lands_in_ledger(monkeypatch):
     gh = FakeGitHub()
     gh.files["sendgrid_events.csv"] = ((HDR + "\n").encode(), "sha0")
+    gh.files["tracking.csv"] = ((",".join(A.CSV_HEADERS) + "\n").encode(), "sha0")
     monkeypatch.setattr(A.requests, "get", gh.get)
     monkeypatch.setattr(A.requests, "put", gh.put)
     monkeypatch.setattr(A, "GITHUB_TOKEN", "t")
@@ -97,5 +99,5 @@ def test_tracking_flush_never_lands_in_ledger(monkeypatch):
         A._buffer.clear()
         A._buffer.append({"timestamp": "2026-10-19 00:00:00", "event": "open", "tracking_id": "1_x_c_t"})
         A._flush_buffer()
-    assert "tracking.csv" in gh.files
+    assert b"1_x_c_t" in gh.files["tracking.csv"][0]
     assert gh.files["sendgrid_events.csv"][0].decode().strip() == HDR
