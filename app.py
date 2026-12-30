@@ -39,6 +39,7 @@ import requests
 from flask import Flask, Response, jsonify, redirect, request
 import privacy
 import readiness
+import custody
 from reel_attribution import build_reel_attribution, is_reel_tracking_id
 
 app = Flask(__name__)
@@ -85,6 +86,11 @@ GITHUB_TOKEN  = os.environ.get("GITHUB_TOKEN", "")
 GITHUB_REPO   = os.environ.get("GITHUB_REPO", "anandakeyclub-ops/permitmap-tracker")
 GITHUB_BRANCH = os.environ.get("GITHUB_BRANCH", "main")
 GITHUB_PATH   = "tracking.csv"
+CUSTODY_MODE = os.environ.get("TRACKER_CUSTODY_MODE", "legacy")
+if CUSTODY_MODE not in {"legacy", "dual"}:
+    raise RuntimeError("invalid tracker custody mode")
+if CUSTODY_MODE == "dual" and (GITHUB_REPO != custody.PUBLIC or GITHUB_BRANCH != "main" or not GITHUB_TOKEN):
+    raise RuntimeError("dual custody requires admitted repositories, main, and credential")
 
 CSV_HEADERS = ["timestamp", "event", "tracking_id", "contractor_id",
                "send_type", "county", "trade", "ip", "user_agent"]
@@ -130,6 +136,8 @@ def _get_remote_csv(path: str | None = None) -> tuple[str, str]:
     response whose body does not match the size GitHub reports, raises
     RemoteFetchError so callers abort instead of overwriting history.
     """
+    if CUSTODY_MODE == "dual":
+        return _custody.reconcile(path or GITHUB_PATH)
     url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{path or GITHUB_PATH}"
     try:
         r = requests.get(url, headers=_github_headers(),
@@ -163,6 +171,9 @@ def _get_remote_csv(path: str | None = None) -> tuple[str, str]:
 
 def _push_csv(content: str, sha: str, path: str | None = None) -> bool:
     """Push updated tracking.csv to GitHub."""
+    if CUSTODY_MODE == "dual":
+        _custody.persist(path or GITHUB_PATH, content, sha)
+        return True
     if not GITHUB_TOKEN:
         print("[tracker] No GITHUB_TOKEN — skipping push")
         return False
@@ -185,9 +196,81 @@ def _push_csv(content: str, sha: str, path: str | None = None) -> bool:
     return False
 
 
+
+def _custody_read(repo, path):
+    if repo not in {custody.PRIVATE, custody.PUBLIC} or path not in custody.FIELDS:
+        raise custody.CustodyError("unadmitted custody location")
+    url = f"https://api.github.com/repos/{repo}/contents/{path}"
+    r = requests.get(url, headers=_github_headers(), params={"ref": "main"},
+                     timeout=15, allow_redirects=False)
+    if r.status_code != 200:
+        raise custody.CustodyError("custody metadata unavailable")
+    meta = r.json()
+    size, sha = meta.get("size"), meta.get("sha")
+    if meta.get("type") != "file" or meta.get("path") != path or type(size) is not int or not 0 < size <= 32*1024*1024:
+        raise custody.CustodyError("custody metadata invalid")
+    raw = base64.b64decode(meta.get("content") or "")
+    if len(raw) != size:
+        r = requests.get(url, headers={**_github_headers(), "Accept": "application/vnd.github.raw+json"},
+                         params={"ref": "main"}, timeout=30, allow_redirects=False)
+        if r.status_code != 200:
+            raise custody.CustodyError("custody raw read unavailable")
+        raw = r.content
+    digest = hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
+    if len(raw) != size or digest != sha:
+        raise custody.CustodyError("custody identity mismatch")
+    return raw.decode("utf-8"), sha
+
+
+def _custody_write(repo, path, content, expected):
+    if repo not in {custody.PRIVATE, custody.PUBLIC} or path not in custody.FIELDS or not expected:
+        raise custody.CustodyError("unadmitted custody update")
+    url = f"https://api.github.com/repos/{repo}/contents/{path}"
+    payload = {"message": "Update minimized custody ledger", "branch": "main", "sha": expected,
+               "content": base64.b64encode(content.encode("utf-8")).decode()}
+    # Even a timeout may have committed. Only exact readback admits success.
+    try:
+        requests.put(url, headers=_github_headers(), json=payload, timeout=30, allow_redirects=False)
+    except requests.RequestException:
+        pass
+    stored, sha = _custody_read(repo, path)
+    if stored != content:
+        raise custody.CustodyError("custody write unconfirmed")
+    return sha
+
+
+_custody = custody.DualLedger(_custody_read, _custody_write)
+_dual_flush_lock = threading.Lock()
+_dual_batch = None
+
+
+def _dual_flush():
+    global _dual_batch, _last_flush
+    if not _dual_flush_lock.acquire(blocking=False):
+        return
+    try:
+        if _dual_batch is None:
+            with _buffer_lock:
+                if _buffer:
+                    _dual_batch = list(_buffer)
+                    _buffer.clear()
+        if _dual_batch is not None:
+            _custody.append_tracking(_dual_batch)
+            _dual_batch = None
+        else:
+            _custody.reconcile(custody.TRACK)
+    except Exception as exc:
+        print(f"[custody] reconciliation deferred: {type(exc).__name__}", flush=True)
+    finally:
+        _last_flush = time.time()
+        _dual_flush_lock.release()
+
+
 def _flush_buffer():
     """Append buffered rows to GitHub CSV."""
     global _last_flush
+    if CUSTODY_MODE == "dual":
+        return _dual_flush()
     with _buffer_lock:
         if not _buffer:
             _last_flush = time.time()
@@ -277,7 +360,7 @@ def _load_all_rows(*, strict: bool = False) -> list[dict]:
         if strict and any(None in row or any(value is None for value in row.values()) for row in rows):
             raise RemoteFetchError("tracking ledger contains malformed rows")
         return rows
-    except (RemoteFetchError, csv.Error, UnicodeError, ValueError) as e:
+    except (RemoteFetchError, custody.CustodyError, requests.RequestException, csv.Error, UnicodeError, ValueError) as e:
         print(f"[tracker] stats fetch failed: {type(e).__name__}")
         if strict:
             raise RemoteFetchError("tracking ledger unavailable") from e
@@ -496,13 +579,15 @@ def _persist_sendgrid_events(events: list[dict]) -> None:
     writer.writeheader()
     for row in existing_rows:
         writer.writerow(row)
+    from sendgrid_suppression import stable_event_id
+    added = 0
     for event in events:
-        event_id = privacy.provider_id(event.get("sg_event_id"))
+        event_id = stable_event_id(event)
         if event_id and event_id in known:
             continue
         email = str(event.get("email") or "").strip().lower()
         writer.writerow(privacy.sendgrid_row({
-            "timestamp": event.get("timestamp", ""),
+            "timestamp": str(event.get("timestamp", "")) if str(event.get("timestamp", "")).isdigit() else "",
             "event": event.get("event", ""),
             "email_hash": hashlib.sha256(email.encode("utf-8")).hexdigest() if email else "",
             "sg_event_id": event_id,
@@ -520,6 +605,9 @@ def _persist_sendgrid_events(events: list[dict]) -> None:
         }))
         if event_id:
             known.add(event_id)
+        added += 1
+    if not added:
+        return
     if sha and len(out.getvalue()) < len(remote):
         raise RuntimeError("SendGrid event ledger would shrink; refusing to write")
     if not _sendgrid_push_csv(out.getvalue(), sha):
@@ -564,21 +652,25 @@ def sendgrid_events():
                    "group_resubscribe", "open", "click"}
         filtered = [e for e in events if isinstance(e, dict) and e.get("event") in allowed]
         with _sendgrid_lock:
-            from sendgrid_suppression import build_suppression_rows, SUPPRESSION_PATH
+            from sendgrid_suppression import build_suppression_rows, SUPPRESSION_PATH, hard_event, valid_email
+            invalid_hard = [e for e in filtered if hard_event(e) and not valid_email(e.get("email"))]
+            valid = [e for e in filtered if not (hard_event(e) and not valid_email(e.get("email")))]
             current, sha = _get_remote_csv(SUPPRESSION_PATH)
-            updated = build_suppression_rows(filtered, current)
+            updated = build_suppression_rows(valid, current)
             if updated != current and not _push_csv(updated, sha, SUPPRESSION_PATH):
                 raise RuntimeError("SendGrid suppression persistence failed")
             # Opt-outs are durable first; telemetry follows and may be retried.
-            _persist_sendgrid_events(filtered)
-        return jsonify({"accepted": len(filtered)}), 200
+            _persist_sendgrid_events(valid)
+            if invalid_hard:
+                raise ValueError("invalid hard suppression identity")
+        return jsonify({"accepted": len(valid)}), 200
     except Exception as exc:
-        print(f"[sendgrid] webhook processing failed: {exc}")
+        print(f"[sendgrid] webhook processing failed: {type(exc).__name__}")
         return jsonify({"error": "processing failed"}), 500
 
 @app.route("/healthz")
 def healthz():
-    return jsonify({"status": "ok", "buffer": len(_buffer), "repo": GITHUB_REPO})
+    return jsonify({"status": "ok", "buffer": len(_buffer) + len(_dual_batch or []), "repo": GITHUB_REPO, "custody_mode": CUSTODY_MODE, "custody_ready": _custody_ready})
 
 
 @app.route("/")
@@ -595,6 +687,22 @@ def _background_flusher():
 threading.Thread(target=_background_flusher, daemon=True).start()
 
 _PROBE_REPO = os.environ.get("CUSTODY_PROBE_REPO", "")
+_custody_ready = False
+
+
+def _start_custody():
+    global _custody_ready
+    try:
+        for path in (custody.SUPPRESSION, custody.EVENT, custody.TRACK):
+            _custody.reconcile(path)
+        _custody_ready = True
+        print("[custody] startup all three ledgers reconciled", flush=True)
+    except Exception as exc:
+        print(f"[custody] startup not ready: {type(exc).__name__}", flush=True)
+
+
+if CUSTODY_MODE == "dual":
+    threading.Thread(target=_start_custody, daemon=True).start()
 if _PROBE_REPO and GITHUB_TOKEN:
     threading.Thread(target=lambda: print(readiness.probe(_PROBE_REPO, _github_headers()), flush=True),
                      daemon=True).start()
