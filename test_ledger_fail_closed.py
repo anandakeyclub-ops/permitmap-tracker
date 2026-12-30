@@ -19,10 +19,10 @@ def meta(raw, with_content=True):
             "content": base64.b64encode(raw).decode() if with_content else ""}
 
 
-def test_404_is_new_file(monkeypatch):
+def test_missing_ledger_is_refused(monkeypatch):
     monkeypatch.setattr(A.requests, "get", lambda *a, **k: R(404))
-    c, sha = A._get_remote_csv()
-    assert sha == "" and c.startswith("timestamp")
+    with pytest.raises(A.RemoteFetchError):
+        A._get_remote_csv()
 
 
 @pytest.mark.parametrize("code", [401, 403, 429, 500, 502])
@@ -110,8 +110,8 @@ def test_no_global_path_swapping(monkeypatch):
     """Concurrent tracking flushes must never be redirected to the SendGrid ledger path."""
     urls = []
     monkeypatch.setattr(A.requests, "get", lambda url, **k: urls.append(url) or R(404))
-    A._get_remote_csv()
-    A._sendgrid_remote_csv()
-    A._get_remote_csv()
+    for fetch in (A._get_remote_csv, A._sendgrid_remote_csv, A._get_remote_csv):
+        with pytest.raises(A.RemoteFetchError):
+            fetch()
     assert [u.rsplit("/", 1)[1] for u in urls] == ["tracking.csv", "sendgrid_events.csv", "tracking.csv"]
     assert A.GITHUB_PATH == "tracking.csv"
