@@ -7,6 +7,10 @@ from urllib.parse import urlsplit
 from reel_attribution import _AUTOMATED, _BROWSER
 
 _EMAIL = re.compile(r"(@|%40|%2540)", re.IGNORECASE)
+_LABEL = re.compile(r"[A-Za-z0-9_\- &/]{0,160}")
+_PROVIDER_ID = re.compile(r"[A-Za-z0-9_\-.=]{0,200}")
+_EVENTS = {"processed", "delivered", "deferred", "bounce", "dropped", "spamreport",
+           "unsubscribe", "group_unsubscribe", "group_resubscribe", "open", "click"}
 _IPV4 = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")
 _SMTP_CODE = re.compile(r"(?<![\d.])[245]\.\d{1,3}\.\d{1,3}(?![\d.])")
 _STATUS = re.compile(r"[245]\.\d{1,3}\.\d{1,3}|\d{3}|bounce|blocked")
@@ -38,8 +42,20 @@ def user_agent(value: object) -> str:
 
 
 def identifier(value: object) -> str:
+    """Campaign labels only; anything else could be personal and is replaced."""
     text = str(value or "")
-    return "redacted" if _EMAIL.search(text) or _IPV4.search(text) else text
+    return text if _LABEL.fullmatch(text) and not _IPV4.search(text) else "redacted"
+
+
+def provider_id(value: object) -> str:
+    """Provider message/event IDs, needed for de-duplication."""
+    text = str(value or "")
+    return text if _PROVIDER_ID.fullmatch(text) else "redacted"
+
+
+def event_name(value: object) -> str:
+    text = str(value or "")
+    return text if text in _EVENTS else "other"
 
 
 def reason(value: object, event: object) -> str:
@@ -48,7 +64,7 @@ def reason(value: object, event: object) -> str:
     if not text:
         return ""
     codes = list(dict.fromkeys(_SMTP_CODE.findall(text)))[:2]
-    return " ".join([identifier(event) or "event", *codes])
+    return " ".join([event_name(event), *codes])
 
 
 def status(value: object) -> str:
@@ -57,22 +73,26 @@ def status(value: object) -> str:
 
 
 def url(value: object) -> str:
-    """Scheme, host and path only: no query, fragment or credentials."""
+    """Scheme and host only."""
     try:
         parts = urlsplit(str(value or ""))
-        if parts.scheme not in ("http", "https") or not parts.hostname:
-            return ""
-        base = f"{parts.scheme}://{parts.hostname}"
+        host = parts.hostname
     except ValueError:
         return ""
-    full = base + parts.path
-    return base if _EMAIL.search(full) or _IPV4.search(parts.path) else full
+    if parts.scheme not in ("http", "https") or not host or _IPV4.search(host):
+        return ""
+    return f"{parts.scheme}://{identifier_host(host)}"
+
+
+def identifier_host(host: str) -> str:
+    return host if _PROVIDER_ID.fullmatch(host) else "redacted"
 
 
 def tracking_row(row: dict) -> dict:
     out = dict(row)
     for key in ("tracking_id", "contractor_id", "send_type", "county", "trade"):
         out[key] = identifier(out.get(key))
+    out["event"] = event_name(out.get("event"))
     out["ip"] = ""
     out["user_agent"] = user_agent(out.get("user_agent"))
     return out
@@ -82,6 +102,10 @@ def sendgrid_row(row: dict) -> dict:
     out = dict(row)
     for key in ("tracking_id", "send_type", "county", "trade"):
         out[key] = identifier(out.get(key))
+    for key in ("sg_event_id", "sg_message_id"):
+        if key in out:
+            out[key] = provider_id(out.get(key))
+    out["event"] = event_name(out.get("event"))
     for key in ("reason", "response"):
         out[key] = reason(out.get(key), out.get("event"))
     out["status"] = status(out.get("status"))
