@@ -117,3 +117,28 @@ def test_import_refuses_unadmitted_private_mode(repo, attested):
                             capture_output=True, text=True, timeout=10)
     assert result.returncode != 0
     assert "private custody requires explicit attestation" in result.stderr
+
+
+def test_private_webhook_failed_suppression_never_acknowledges_or_writes_event(private):
+    client = A.app.test_client()
+    events = [{"event": "unsubscribe", "email": "synthetic-retry@example.invalid",
+               "sg_event_id": "synthetic-suppression-retry", "timestamp": 1792999999}]
+    original = dict(private.data)
+    private.fail = True
+    assert client.post("/api/webhooks/sendgrid/events", json=events).status_code == 500
+    assert private.writes == [C.SUPPRESSION]
+    assert private.data == original
+    private.fail = False
+    assert client.post("/api/webhooks/sendgrid/events", json=events).status_code == 200
+    assert private.writes == [C.SUPPRESSION, C.SUPPRESSION, C.EVENT]
+    assert len(C.rows(C.SUPPRESSION, private.data[C.SUPPRESSION])) == 2
+    assert len(C.rows(C.EVENT, private.data[C.EVENT])) == 1
+
+
+def test_private_webhook_invalid_signature_is_zero_io(private, monkeypatch):
+    monkeypatch.setattr(A, "_verify_sendgrid_signature", lambda payload: False)
+    monkeypatch.setattr(A._custody, "read", lambda *a, **kw: pytest.fail("unauthenticated read"))
+    response = A.app.test_client().post("/api/webhooks/sendgrid/events", json=[
+        {"event": "unsubscribe", "email": "synthetic@example.invalid"}])
+    assert response.status_code == 401
+    assert private.writes == []
